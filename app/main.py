@@ -1,6 +1,8 @@
+import asyncio
 import json
 import random
 import copy
+import secrets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -163,6 +165,21 @@ available_characters = list(PLAYER_CHARACTERS.keys())
 
 clients: set[WebSocket] = set()
 ws_to_player: dict[WebSocket, str] = {}
+sessions: dict[str, str] = {}  # session token -> player name
+
+HEARTBEAT_TIMEOUT = 45  # seconds without any client message before the socket is dropped
+
+def create_session(player: str) -> str:
+    token = secrets.token_urlsafe(24)
+    sessions[token] = player
+    return token
+
+def end_sessions(player: str):
+    for token in [t for t, p in sessions.items() if p == player]:
+        del sessions[token]
+
+def is_connected(player: str) -> bool:
+    return player in ws_to_player.values()
 
 def get_random_character(num: int = 1):
     global available_characters
@@ -207,10 +224,13 @@ def reset_game():
 # ======================
 
 async def broadcast():
+    for name, data in game_state["players"].items():
+        data["connected"] = is_connected(name)
+
     payload = json.dumps({"type": "STATE", "state": game_state})
     dead = []
 
-    for ws in clients:
+    for ws in list(clients):
         try:
             await ws.send_text(payload)
         except Exception:
@@ -297,353 +317,397 @@ def draw_cards(player: str, count: int = 1):
     
     return drawn
 
-@app.websocket("/ws")
-async def websocket_endpoint(ws: WebSocket):
+async def handle_message(ws: WebSocket, msg: dict) -> bool:
+    """Apply a single client message. Returns False when no broadcast is needed."""
     global game_state, available_characters
 
-    await ws.accept()
-    clients.add(ws)
-    
-    # Send initial state
-    await ws.send_text(json.dumps({"type": "STATE", "state": game_state}))
+    match msg.get("type"):
+        case "PING":
+            await ws.send_text(json.dumps({"type": "PONG"}))
+            return False
 
-    try:
-        while True:
-            raw = await ws.receive_text()
-            msg = json.loads(raw)
+        case "JOIN":
+            player = msg["player"]
+            token = msg.get("token")
+            resumed = (
+                token in sessions
+                and sessions[token] == player
+                and player in game_state["players"]
+            )
 
-            match msg.get("type"):
-                case "JOIN":
-                    player = msg["player"]
+            if resumed:
+                if not is_connected(player):
+                    add_log(f"{player} reconnected")
+            else:
+                token = create_session(player)
+                save_state()
+                add_log(f"{player} joined the game")
+
+                if player not in game_state["players"]:
+                    game_state["players"][player] = {
+                        "health": 5,
+                        "maxHealth": 5,
+                        "hand": [],
+                        "applied": [],
+                        "character": get_random_character(2),
+                    }
+                    drawn = draw_cards(player, 5)
+                    add_log(f"{player} given {drawn} card(s)")
+
+            ws_to_player[ws] = player
+            await ws.send_text(json.dumps({"type": "SESSION", "token": token, "player": player}))
+
+            if game_state["currentTurn"] is None:
+                game_state["currentTurn"] = player
+
+        case "DRAW_CARD":
+            player = ws_to_player.get(ws)
+            if player:
+                save_state()
+                drawn = draw_cards(player, 1)
+                if drawn > 0:
+                    add_log(f"{player} drew {drawn} card(s)")
+
+            if game_state["usedPile"] and game_state["deck"].__len__() <= 5:
+                game_state["deck"].extend(game_state["usedPile"])
+                game_state["usedPile"] = []
+                game_state["deck"] = shuffle(game_state["deck"])
+
+        case "UNDO":
+            game_state = GAME_STATE_HIST.pop() if GAME_STATE_HIST else game_state
+
+        case "MOVE_CARD":
+            player = ws_to_player.get(ws)
+
+            card_id = msg["cardId"]
+            pos = msg["position"]
+            for card in game_state["board"]:
+                if card["id"] == card_id:
                     save_state()
-                    add_log(f"{player} joined the game")
+                    card["position"] = pos
+                    card["inHand"] = False
+                    add_log(f"{player} played {card['name']}")
+                    break
 
-                    if player not in game_state["players"]:
-                        game_state["players"][player] = {
-                            "health": 5,
-                            "maxHealth": 5,
-                            "hand": [],
-                            "applied": [],
-                            "character": get_random_character(2),
-                        }
-                        drawn = draw_cards(player, 5)
-                        add_log(f"{player} given {drawn} card(s)")
-                        
-                    ws_to_player[ws] = player
+        case "RETURN_TO_HAND":
+            player = ws_to_player.get(ws)
+            card_id = msg["cardId"]
 
-                    if game_state["currentTurn"] is None:
-                        game_state["currentTurn"] = player
-                        
-                case "DRAW_CARD":
-                    player = ws_to_player.get(ws)
-                    if player:
-                        save_state()
-                        drawn = draw_cards(player, 1)
-                        if drawn > 0:
-                            add_log(f"{player} drew {drawn} card(s)")
-                    
-                    if game_state["usedPile"] and game_state["deck"].__len__() <= 5:
-                        game_state["deck"].extend(game_state["usedPile"])
-                        game_state["usedPile"] = []
-                        game_state["deck"] = shuffle(game_state["deck"])
-                
-                case "UNDO":
-                    game_state = GAME_STATE_HIST.pop() if GAME_STATE_HIST else game_state
-                    
-                case "MOVE_CARD":
-                    player = ws_to_player.get(ws)
-                    
-                    card_id = msg["cardId"]
-                    pos = msg["position"]
-                    for card in game_state["board"]:
-                        if card["id"] == card_id:
-                            save_state()
-                            card["position"] = pos
-                            card["inHand"] = False
-                            add_log(f"{player} played {card['name']}")
-                            break
-                
-                case "RETURN_TO_HAND":
-                    player = ws_to_player.get(ws)
-                    card_id = msg["cardId"]
-                    
-                    for card in game_state["board"]:
-                        if card["id"] == card_id:
-                            save_state()
-                            card["position"] = None
-                            card["inHand"] = True
-                            add_log(f"{player} returned {card['name']}")
-                            break
-                        
-                case "DISCARD_CARD":
-                    player = ws_to_player.get(ws)
-                    
-                    card_id = msg["cardId"]
-                    card = next((c for c in game_state["board"] if c["id"] == card_id), None)
-                    if not card:
-                        return
-
-                    owner = card["owner"]
+            for card in game_state["board"]:
+                if card["id"] == card_id:
                     save_state()
-                    
-                    add_log(f"{player} discarded {card['name']}")
-                    
-                    game_state["board"] = [c for c in game_state["board"] if c["id"] != card_id]
-                    game_state["usedPile"].append(card["cardFile"])
+                    card["position"] = None
+                    card["inHand"] = True
+                    add_log(f"{player} returned {card['name']}")
+                    break
+
+        case "DISCARD_CARD":
+            player = ws_to_player.get(ws)
+
+            card_id = msg["cardId"]
+            card = next((c for c in game_state["board"] if c["id"] == card_id), None)
+            if not card:
+                return
+
+            owner = card["owner"]
+            save_state()
+
+            add_log(f"{player} discarded {card['name']}")
+
+            game_state["board"] = [c for c in game_state["board"] if c["id"] != card_id]
+            game_state["usedPile"].append(card["cardFile"])
+            game_state["players"][owner]["hand"].remove(card_id)
+            game_state["players"][owner]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
+
+        case "APPLY":
+            player = ws_to_player.get(ws)
+            card_id = msg["cardId"]
+            target_player = msg["target"]
+
+            card = next((c for c in game_state["board"] if c["id"] == card_id), None)
+            if card and target_player in game_state["players"]:
+                save_state()
+                owner = card["owner"]
+                if card_id in game_state["players"][owner]["hand"]:
                     game_state["players"][owner]["hand"].remove(card_id)
                     game_state["players"][owner]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
 
-                case "APPLY":
-                    player = ws_to_player.get(ws)
-                    card_id = msg["cardId"]
-                    target_player = msg["target"]
+                card["inHand"] = False
+                card["position"] = None
 
-                    card = next((c for c in game_state["board"] if c["id"] == card_id), None)
-                    if card and target_player in game_state["players"]:
+                if "applied" not in game_state["players"][target_player]:
+                    game_state["players"][target_player]["applied"] = []
+
+                game_state["players"][target_player]["applied"].append(card)
+                add_log(f"{player} applied {card['name']} to {target_player}")
+
+        case "APPLIED_REMOVE":
+            player = ws_to_player.get(ws)
+            card_id = msg["cardId"]
+
+            card = next((c for c in game_state["board"] if c["id"] == card_id), None)
+            if card:
+                target_name = None
+                for p_name, p_data in game_state["players"].items():
+                    applied_list = p_data.get("applied", [])
+                    if any(c["id"] == card_id for c in applied_list):
                         save_state()
-                        owner = card["owner"]
-                        if card_id in game_state["players"][owner]["hand"]:
-                            game_state["players"][owner]["hand"].remove(card_id)
-                            game_state["players"][owner]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
+                        target_name = p_name
+                        p_data["applied"] = [c for c in applied_list if c["id"] != card_id]
+                        break
 
-                        card["inHand"] = False
-                        card["position"] = None
-                        
-                        if "applied" not in game_state["players"][target_player]:
-                            game_state["players"][target_player]["applied"] = []
-                        
-                        game_state["players"][target_player]["applied"].append(card)
-                        add_log(f"{player} applied {card['name']} to {target_player}")
-                
-                case "APPLIED_REMOVE":
-                    player = ws_to_player.get(ws)
-                    card_id = msg["cardId"]
+                if target_name:
+                    add_log(f"{player} removed {card['name']} from {target_name}")
+                    game_state["usedPile"].append(card["cardFile"])
+                    game_state["board"] = [c for c in game_state["board"] if c["id"] != card_id]
 
-                    card = next((c for c in game_state["board"] if c["id"] == card_id), None)
-                    if card:
-                        target_name = None
-                        for p_name, p_data in game_state["players"].items():
-                            applied_list = p_data.get("applied", [])
-                            if any(c["id"] == card_id for c in applied_list):
-                                save_state()
-                                target_name = p_name
-                                p_data["applied"] = [c for c in applied_list if c["id"] != card_id]
-                                break
-                        
-                        if target_name:
-                            add_log(f"{player} removed {card['name']} from {target_name}")
-                            game_state["usedPile"].append(card["cardFile"])
-                            game_state["board"] = [c for c in game_state["board"] if c["id"] != card_id]
-                
-                case "RESET":
-                    game_state = reset_game()
-                
-                case "UPDATE_HEALTH":
-                    player = msg["player"]
-                    save_state()
-                    delta = msg["delta"]
-                                        
-                    p = game_state["players"][player]
-                    p["health"] = max(0, min(p["maxHealth"], p["health"] + delta))
-                
-                    if delta > 0:
-                        add_log(f"{player} healed {delta} health to {p['health']}")
-                    else:
-                        add_log(f"{player} lost {abs(delta)} health to {p['health']}")
-                
-                case "TRANSFER_START":
-                    initiator = msg["from"]
-                    target = msg["to"]
+        case "RESET":
+            game_state = reset_game()
 
-                    save_state()
-                    add_log(f"{initiator} initiated a transfer with {target}")
+        case "UPDATE_HEALTH":
+            player = msg["player"]
+            save_state()
+            delta = msg["delta"]
 
-                    if game_state["transfer"] is not None:
-                        return  # only one transfer at a time
+            p = game_state["players"][player]
+            p["health"] = max(0, min(p["maxHealth"], p["health"] + delta))
 
-                    if initiator not in game_state["players"]:
-                        return
-                    if target not in game_state["players"]:
-                        return
+            if delta > 0:
+                add_log(f"{player} healed {delta} health to {p['health']}")
+            else:
+                add_log(f"{player} lost {abs(delta)} health to {p['health']}")
 
-                    game_state["transfer"] = {
-                        "from": initiator,
-                        "to": target,
-                        "mode": "SELECT",
-                        "selectedCards": []
-                    }
-                    
-                case "TRANSFER_SWAP_HANDS":
-                    t = game_state["transfer"]
-                    if not t:
-                        return
+        case "TRANSFER_START":
+            initiator = msg["from"]
+            target = msg["to"]
 
-                    save_state()
-                    a, b = t["from"], t["to"]
-                    
-                    add_log(f"{a} and {b} swapped hands")
+            save_state()
+            add_log(f"{initiator} initiated a transfer with {target}")
 
-                    game_state["players"][a]["hand"], game_state["players"][b]["hand"] = (
-                        game_state["players"][b]["hand"],
-                        game_state["players"][a]["hand"],
-                    )
-                    
+            if game_state["transfer"] is not None:
+                return  # only one transfer at a time
+
+            if initiator not in game_state["players"]:
+                return
+            if target not in game_state["players"]:
+                return
+
+            game_state["transfer"] = {
+                "from": initiator,
+                "to": target,
+                "mode": "SELECT",
+                "selectedCards": []
+            }
+
+        case "TRANSFER_SWAP_HANDS":
+            t = game_state["transfer"]
+            if not t:
+                return
+
+            save_state()
+            a, b = t["from"], t["to"]
+
+            add_log(f"{a} and {b} swapped hands")
+
+            game_state["players"][a]["hand"], game_state["players"][b]["hand"] = (
+                game_state["players"][b]["hand"],
+                game_state["players"][a]["hand"],
+            )
+
+            for card in game_state["board"]:
+                if card["id"] in game_state["players"][a]["hand"]:
+                    card["owner"] = a
+                elif card["id"] in game_state["players"][b]["hand"]:
+                    card["owner"] = b
+
+            game_state["transfer"] = None
+
+            game_state["players"][a]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
+            game_state["players"][b]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
+
+
+        case "TRANSFER_SELECT_CARDS":
+            t = game_state["transfer"]
+            from_p, to_p = t["from"], t["to"]
+
+            save_state()
+            for cid in msg["cardIds"]:
+                if cid in game_state["players"][from_p]["hand"]:
+                    game_state["players"][from_p]["hand"].remove(cid)
+                    game_state["players"][to_p]["hand"].append(cid)
+
                     for card in game_state["board"]:
-                        if card["id"] in game_state["players"][a]["hand"]:
-                            card["owner"] = a
-                        elif card["id"] in game_state["players"][b]["hand"]:
-                            card["owner"] = b
-                    
-                    game_state["transfer"] = None
-                    
-                    game_state["players"][a]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
-                    game_state["players"][b]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
-                    
-                
-                case "TRANSFER_SELECT_CARDS":
-                    t = game_state["transfer"]
-                    from_p, to_p = t["from"], t["to"]
+                        if card["id"] == cid:
+                            card["owner"] = to_p
 
+            add_log(f"{to_p} took {msg['cardIds'].__len__()} card(s) from {from_p}")
+
+            game_state["players"][from_p]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
+            game_state["players"][to_p]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
+
+            game_state["transfer"] = None
+
+        case "TRANSFER_DISCARD_CARDS":
+            t = game_state.get("transfer")
+            if not t:
+                return
+
+            save_state()
+
+            from_p = t.get("from")
+            initiator = t.get("to")
+
+            if from_p not in game_state["players"]:
+                game_state["transfer"] = None
+                return
+
+            hand = game_state["players"][from_p]["hand"]
+
+            for cid in msg.get("cardIds", []):
+                # Safely locate card on board
+                card = next((c for c in game_state["board"] if c["id"] == cid), None)
+                if not card:
+                    continue  # already discarded / invalid
+
+                # Remove from player's hand if present
+                if cid in hand:
+                    hand.remove(cid)
+
+                # Move card to used pile
+                game_state["usedPile"].append(card["cardFile"])
+
+                # Remove from board
+                game_state["board"].remove(card)
+
+                add_log(f"{initiator} discarded {card['name']} from {from_p}")
+
+            # End transfer
+            game_state["transfer"] = None
+            game_state["players"][from_p]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
+
+
+        case "TRANSFER_CANCEL":
+            save_state()
+            add_log("Transfer was cancelled")
+            game_state["transfer"] = None
+
+        case "END_TURN":
+            player = ws_to_player.get(ws)
+            if game_state.get("currentTurn") == player:
+                if len(game_state["players"][player]["hand"]) > 5:
+                    await ws.send_text(json.dumps({
+                        "type": "ERROR",
+                        "message": "Player has more than 5 cards.Please discard."
+                    }))
+                    return False
+                p_list = list(game_state["players"].keys())
+                if p_list:
                     save_state()
-                    for cid in msg["cardIds"]:
-                        if cid in game_state["players"][from_p]["hand"]:
-                            game_state["players"][from_p]["hand"].remove(cid)
-                            game_state["players"][to_p]["hand"].append(cid)
+                    idx = p_list.index(player)
+                    next_p = p_list[(idx + 1) % len(p_list)]
+                    game_state["currentTurn"] = next_p
 
-                            for card in game_state["board"]:
-                                if card["id"] == cid:
-                                    card["owner"] = to_p
-                                    
-                    add_log(f"{to_p} took {msg['cardIds'].__len__()} card(s) from {from_p}")
+                    drawn = draw_cards(next_p, 2)
+                    if drawn > 0:
+                        add_log(f"{next_p} drew {drawn} card(s)")
 
-                    game_state["players"][from_p]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
-                    game_state["players"][to_p]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
-                    
-                    game_state["transfer"] = None
-                    
-                case "TRANSFER_DISCARD_CARDS":
-                    t = game_state.get("transfer")
-                    if not t:
-                        return
+                    if game_state["usedPile"] and len(game_state["deck"]) <= 5:
+                        game_state["deck"].extend(game_state["usedPile"])
+                        game_state["usedPile"] = []
+                        game_state["deck"] = shuffle(game_state["deck"])
 
-                    save_state()
+                    add_log(f"Turn passed to {next_p}")
 
-                    from_p = t.get("from")
-                    initiator = t.get("to")
-                    
-                    if from_p not in game_state["players"]:
-                        game_state["transfer"] = None
-                        return
+        case "LEAVE":
+            player = ws_to_player.get(ws)
+            if player and player in game_state["players"]:
+                save_state()
+                add_log(f"{player} left the game")
 
-                    hand = game_state["players"][from_p]["hand"]
-
-                    for cid in msg.get("cardIds", []):
-                        # Safely locate card on board
-                        card = next((c for c in game_state["board"] if c["id"] == cid), None)
-                        if not card:
-                            continue  # already discarded / invalid
-
-                        # Remove from player's hand if present
-                        if cid in hand:
-                            hand.remove(cid)
-
-                        # Move card to used pile
-                        game_state["usedPile"].append(card["cardFile"])
-
-                        # Remove from board
+                # 1️⃣ Return hand cards to deck
+                for cid in game_state["players"][player]["hand"]:
+                    card = next((c for c in game_state["board"] if c["id"] == cid), None)
+                    if card:
+                        game_state["deck"].append(card["cardFile"])
                         game_state["board"].remove(card)
 
-                        add_log(f"{initiator} discarded {card['name']} from {from_p}")
-                    
-                    # End transfer
+                # 2️⃣ Safety: remove any stray board cards owned by player
+                stray = [c for c in game_state["board"] if c["owner"] == player]
+                for card in stray:
+                    game_state["deck"].append(card["cardFile"])
+                    game_state["board"].remove(card)
+
+                # 3️⃣ Handle turn if active player leaves
+                if game_state.get("currentTurn") == player:
+                    p_list = list(game_state["players"].keys())
+                    if len(p_list) > 1:
+                        idx = p_list.index(player)
+                        next_p = p_list[(idx + 1) % len(p_list)]
+                        game_state["currentTurn"] = next_p
+                        add_log(f"Turn passed to {next_p}")
+                    else:
+                        game_state["currentTurn"] = None
+
+                # 4️⃣ Remove player from game
+                del game_state["players"][player]
+
+                # 5️⃣ Cancel transfer if involved
+                t = game_state.get("transfer")
+                if t and (t["from"] == player or t["to"] == player):
                     game_state["transfer"] = None
-                    game_state["players"][from_p]["hand"].sort(key=lambda cid: int(cid.split("-")[1]))
 
-                    
-                case "TRANSFER_CANCEL":
-                    save_state()
-                    add_log("Transfer was cancelled")
-                    game_state["transfer"] = None
+            end_sessions(player)
+            ws_to_player.pop(ws, None)
 
-                case "END_TURN":
-                    player = ws_to_player.get(ws)
-                    if game_state.get("currentTurn") == player:
-                        if len(game_state["players"][player]["hand"]) > 5:
-                            await ws.send_text(json.dumps({
-                                "type": "ERROR",
-                                "message": "Player has more than 5 cards.Please discard."
-                            }))
-                            continue
-                        p_list = list(game_state["players"].keys())
-                        if p_list:
-                            save_state()
-                            idx = p_list.index(player)
-                            next_p = p_list[(idx + 1) % len(p_list)]
-                            game_state["currentTurn"] = next_p
+    return True
 
-                            drawn = draw_cards(next_p, 2)
-                            if drawn > 0:
-                                add_log(f"{next_p} drew {drawn} card(s)")
-                            
-                            if game_state["usedPile"] and len(game_state["deck"]) <= 5:
-                                game_state["deck"].extend(game_state["usedPile"])
-                                game_state["usedPile"] = []
-                                game_state["deck"] = shuffle(game_state["deck"])
 
-                            add_log(f"Turn passed to {next_p}")
-                    
-                case "LEAVE":
-                    player = ws_to_player.get(ws)
-                    if player and player in game_state["players"]:
-                        save_state()
-                        add_log(f"{player} left the game")
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    clients.add(ws)
 
-                        # 1️⃣ Return hand cards to deck
-                        for cid in game_state["players"][player]["hand"]:
-                            card = next((c for c in game_state["board"] if c["id"] == cid), None)
-                            if card:
-                                game_state["deck"].append(card["cardFile"])
-                                game_state["board"].remove(card)
+    # Send initial state
+    await ws.send_text(json.dumps({"type": "STATE", "state": game_state}))
 
-                        # 2️⃣ Safety: remove any stray board cards owned by player
-                        stray = [c for c in game_state["board"] if c["owner"] == player]
-                        for card in stray:
-                            game_state["deck"].append(card["cardFile"])
-                            game_state["board"].remove(card)
+    # Idle timeout is only enforced once the client proves it sends heartbeats,
+    # so older clients without PING support are never dropped for being quiet.
+    heartbeat = False
 
-                        # 3️⃣ Handle turn if active player leaves
-                        if game_state.get("currentTurn") == player:
-                            p_list = list(game_state["players"].keys())
-                            if len(p_list) > 1:
-                                idx = p_list.index(player)
-                                next_p = p_list[(idx + 1) % len(p_list)]
-                                game_state["currentTurn"] = next_p
-                                add_log(f"Turn passed to {next_p}")
-                            else:
-                                game_state["currentTurn"] = None
+    try:
+        while True:
+            try:
+                raw = await asyncio.wait_for(
+                    ws.receive_text(), timeout=HEARTBEAT_TIMEOUT if heartbeat else None
+                )
+            except asyncio.TimeoutError:
+                print(f"{ws_to_player.get(ws, 'client')} missed heartbeats, closing socket")
+                await ws.close(code=1001)
+                break
 
-                        # 4️⃣ Remove player from game
-                        del game_state["players"][player]
-
-                        # 5️⃣ Cancel transfer if involved
-                        t = game_state.get("transfer")
-                        if t and (t["from"] == player or t["to"] == player):
-                            game_state["transfer"] = None
-                
-            await broadcast()
+            try:
+                msg = json.loads(raw)
+                heartbeat = heartbeat or msg.get("type") == "PING"
+                if await handle_message(ws, msg):
+                    await broadcast()
+            except WebSocketDisconnect:
+                raise
+            except Exception as e:
+                print(f"Failed to handle message {raw!r}: {e!r}")
+                await ws.send_text(json.dumps({"type": "ERROR", "message": "Action failed"}))
 
     except WebSocketDisconnect:
-        print("WebSocketDisconnect...")
-        player = ws_to_player.get(ws)
-        if player:
-            print(f"{player} disconnected")
+        pass
+    except Exception as e:
+        print(f"WebSocket error: {e!r}")
     finally:
-        player = ws_to_player.get(ws)
-        if player:
-            add_log(f"{player} disconnected")
-
         clients.discard(ws)
-        ws_to_player.pop(ws, None)
+        player = ws_to_player.pop(ws, None)
+        # Keep the player's seat; they can resume with their session token.
+        if player and player in game_state["players"] and not is_connected(player):
+            print(f"{player} disconnected")
+            add_log(f"{player} disconnected")
+            await broadcast()
 
 
 # ======================
